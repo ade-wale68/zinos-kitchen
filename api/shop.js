@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS zk_settings (key text PRIMARY KEY,value text NOT NULL
 `;
 const deliveryZones={campus:{label:'University of Ilorin — On campus',fee:500},college:{label:'University of Ilorin — College',fee:1200},offcampus:{label:'University of Ilorin — Off-campus vicinity',fee:1000}};
 const accountSchema=`
+ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS checkout_url text;
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_zone text;
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_fee integer NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS zk_customers(id uuid PRIMARY KEY,name text NOT NULL,email text UNIQUE NOT NULL,phone text NOT NULL,password_hash text NOT NULL,created timestamptz DEFAULT now());
@@ -111,11 +112,14 @@ export default async function handler(req,res){
  if(b.action==='verifyPayment'){if(!o.payment_ref)throw fail('Payment has not been started');return res.json(await verifyPayment(p,o.payment_ref))}
  if(o.payment_status==='paid'||o.status==='cancelled')throw fail('This order cannot be paid');
  if(o.method==='delivery'&&!o.delivery_zone)throw fail('Delivery charges for this older order must be confirmed by the kitchen');
- if(o.payment_ref)throw fail('Payment was already started. Verify the existing payment or contact the kitchen.');
+ if(!process.env.PAYSTACK_SECRET_KEY)throw fail('Online payments are not activated yet',503);
+ if(o.payment_ref){const verified=await verifyPayment(p,o.payment_ref);if(verified.paid)return res.json({paid:true});if(o.checkout_url)return res.json({url:o.checkout_url});throw fail('Payment was already started. Verify the existing payment or contact the kitchen.');}
  const origin=process.env.PUBLIC_SITE_URL;if(!origin)throw fail('Payment callback is not configured',503);
  const ref='zk-'+crypto.randomUUID();const lock=await p.query('UPDATE zk_orders SET payment_ref=$1 WHERE id=$2 AND payment_ref IS NULL RETURNING id',[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
  const v=await paystack('/transaction/initialize',{email:c.email,amount:o.total*100,currency:'NGN',reference:ref,callback_url:origin+'/account.html?order='+o.id});
- return res.json({url:v.authorization_url});
+ const url=new URL(v.authorization_url);if(url.protocol!=='https:'||url.hostname!=='checkout.paystack.com')throw fail('Invalid payment checkout URL',502);
+ await p.query('UPDATE zk_orders SET checkout_url=$1 WHERE id=$2 AND payment_ref=$3',[url.href,o.id,ref]);
+ return res.json({url:url.href});
  }
  if(b.action==='order'){
  const c=await customer(p,req);if(!c)throw fail('Create an account or sign in before ordering',401);
