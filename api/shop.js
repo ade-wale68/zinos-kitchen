@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS zk_bookings (
 );
 CREATE TABLE IF NOT EXISTS zk_settings (key text PRIMARY KEY,value text NOT NULL);
 `;
+const deliveryZones={campus:{label:'University of Ilorin — On campus',fee:500},college:{label:'University of Ilorin — College',fee:1200},offcampus:{label:'University of Ilorin — Off-campus vicinity',fee:1000}};
 const accountSchema=`
+ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_zone text;
+ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_fee integer NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS zk_customers(id uuid PRIMARY KEY,name text NOT NULL,email text UNIQUE NOT NULL,phone text NOT NULL,password_hash text NOT NULL,created timestamptz DEFAULT now());
 CREATE TABLE IF NOT EXISTS zk_sessions(token_hash text PRIMARY KEY,customer_id uuid REFERENCES zk_customers(id) ON DELETE CASCADE,expires timestamptz NOT NULL);
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS customer_id uuid REFERENCES zk_customers(id);
@@ -79,7 +82,7 @@ export default async function handler(req,res){
  const reviews=(await p.query('SELECT nickname,rating,body,created FROM zk_reviews WHERE visible ORDER BY created DESC LIMIT 100')).rows;
  const dishes=await p.query(`SELECT d.*,s.day::text,s.stock,s.starts::text,s.ends::text FROM zk_dishes d LEFT JOIN zk_daily s ON d.id=s.dish_id AND s.day=$1 WHERE d.enabled ORDER BY d.id`,[today]);
  const settings=await p.query('SELECT * FROM zk_settings');
- return res.json({today,now,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),reviews,dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ return res.json({today,now,deliveryZones,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),reviews,dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(req.method!=='POST')throw fail('Method not allowed',405);
  const b=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
@@ -101,11 +104,11 @@ export default async function handler(req,res){
  }
  if(b.action==='account'||b.action==='pay'||b.action==='verifyPayment'){
  const c=await customer(p,req);if(!c)throw fail('Please sign in',401);
- if(b.action==='account'){const orders=(await p.query('SELECT id,requested::text,items,total,status,payment_status,payment_ref,created FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;return res.json({customer:c,orders})}
+ if(b.action==='account'){const orders=(await p.query('SELECT id,requested::text,items,total,status,payment_status,payment_ref,created,delivery_zone,delivery_fee,method FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;return res.json({customer:c,orders})}
  const o=(await p.query('SELECT * FROM zk_orders WHERE id::text=$1 AND customer_id=$2',[clean(b.id,36),c.id])).rows[0];if(!o)throw fail('Order not found',404);
  if(b.action==='verifyPayment'){if(!o.payment_ref)throw fail('Payment has not been started');return res.json(await verifyPayment(p,o.payment_ref))}
  if(o.payment_status==='paid'||o.status==='cancelled')throw fail('This order cannot be paid');
- if(o.method==='delivery')throw fail('Delivery charges must be confirmed by the kitchen before online payment');
+ if(o.method==='delivery'&&!o.delivery_zone)throw fail('Delivery charges for this older order must be confirmed by the kitchen');
  if(o.payment_ref)throw fail('Payment was already started. Verify the existing payment or contact the kitchen.');
  const origin=process.env.PUBLIC_SITE_URL;if(!origin)throw fail('Payment callback is not configured',503);
  const ref='zk-'+crypto.randomUUID();const lock=await p.query('UPDATE zk_orders SET payment_ref=$1 WHERE id=$2 AND payment_ref IS NULL RETURNING id',[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
@@ -120,7 +123,8 @@ export default async function handler(req,res){
  const name=required(b.name,'Name'),phone=required(b.phone,'Phone',50),address=b.method==='delivery'?required(b.address,'Delivery address',500):'Pickup';
  if(!Array.isArray(b.items)||!b.items.length||b.items.length>30)throw fail('Add between 1 and 30 items');
  client=await p.connect();await client.query('BEGIN');
- const items=[];let total=0;
+ const zone=b.method==='delivery'&&Object.hasOwn(deliveryZones,String(b.delivery_zone))?deliveryZones[b.delivery_zone]:null;if(b.method==='delivery'&&!zone)throw fail('Choose a delivery location');const deliveryFee=zone?.fee||0;
+ const items=[];let total=deliveryFee;
  const sorted=[...b.items].sort((a,b)=>Number(a.id)-Number(b.id));
  for(const item of sorted){
  const id=integer(item.id,1,Number.MAX_SAFE_INTEGER,'dish'),qty=integer(item.qty,1,100,'quantity');
@@ -137,8 +141,8 @@ export default async function handler(req,res){
  }else throw fail('Invalid order type');
  total+=d.price*qty;if(total>2147483647)throw fail('Order value is too large');
  }
- const id=crypto.randomUUID();await client.query('INSERT INTO zk_orders(id,name,phone,address,method,requested,notes,items,total,customer_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',[id,name,phone,address,b.method,requested,clean(b.notes,1000),JSON.stringify(items),total,c.id]);
- await client.query('COMMIT');return res.status(201).json({id,total});
+ const id=crypto.randomUUID();await client.query('INSERT INTO zk_orders(id,name,phone,address,method,requested,notes,items,total,customer_id,delivery_zone,delivery_fee) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',[id,name,phone,address,b.method,requested,clean(b.notes,1000),JSON.stringify(items),total,c.id,zone?.label||null,deliveryFee]);
+ await client.query('COMMIT');return res.status(201).json({id,total,deliveryFee});
  }
  if(b.action==='booking'){
  const day=date(b.day);if(day<today)throw fail('Choose a future appointment date');
@@ -165,7 +169,7 @@ export default async function handler(req,res){
  if(b.action==='customerOrders'){
  const id=required(b.id,'Customer ID',36);
  const c=(await p.query('SELECT id,name,email,phone,username,created FROM zk_customers WHERE id::text=$1',[id])).rows[0];if(!c)throw fail('Customer not found',404);
- const orders=(await p.query('SELECT id,name,phone,address,method,requested::text,notes,items,total,status,payment_status,created FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;
+ const orders=(await p.query('SELECT id,name,phone,address,method,requested::text,notes,items,total,status,payment_status,created,delivery_zone,delivery_fee FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;
  return res.json({customer:c,orders});
  }
  if(b.action==='admin'){
