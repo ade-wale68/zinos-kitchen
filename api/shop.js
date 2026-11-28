@@ -155,9 +155,15 @@ export default async function handler(req,res){
  const id=crypto.randomUUID();await p.query('INSERT INTO zk_media VALUES($1,$2,$3)',[id,mime,bytes]);return res.json({url:'/api/shop?media='+id});
  }
  if(b.action==='reviewVisibility'){await p.query('UPDATE zk_reviews SET visible=$1 WHERE customer_id::text=$2',[b.visible===true,clean(b.id,36)]);return res.json({ok:true})}
+ if(b.action==='customerOrders'){
+ const id=required(b.id,'Customer ID',36);
+ const c=(await p.query('SELECT id,name,email,phone,username,created FROM zk_customers WHERE id::text=$1',[id])).rows[0];if(!c)throw fail('Customer not found',404);
+ const orders=(await p.query('SELECT id,name,phone,address,method,requested::text,notes,items,total,status,payment_status,created FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;
+ return res.json({customer:c,orders});
+ }
  if(b.action==='admin'){
- const [dishes,daily,orders,bookings,settings,reviews,weekly]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC'),p.query('SELECT w.*,w.starts::text AS starts,w.ends::text AS ends,d.name FROM zk_weekly w JOIN zk_dishes d ON d.id=w.dish_id ORDER BY w.weekday,d.name')]);
- return res.json({today,weekly:weekly.rows,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ const [dishes,daily,orders,bookings,settings,reviews,weekly,customers]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC'),p.query('SELECT w.*,w.starts::text AS starts,w.ends::text AS ends,d.name FROM zk_weekly w JOIN zk_dishes d ON d.id=w.dish_id ORDER BY w.weekday,d.name'),p.query(`SELECT c.id,c.name,c.email,c.phone,c.username,c.created,COUNT(o.id)::int AS order_count,COALESCE(SUM(o.total) FILTER(WHERE o.status<>'cancelled'),0)::text AS order_value,COALESCE(SUM(o.total) FILTER(WHERE o.payment_status='paid'),0)::text AS paid_value,MAX(o.created) AS last_order,ARRAY_REMOVE(ARRAY_AGG(DISTINCT CASE WHEN o.method='delivery' THEN NULLIF(o.address,'') END),NULL) AS addresses FROM zk_customers c LEFT JOIN zk_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY c.created DESC`)]);
+ return res.json({today,customers:customers.rows,weekly:weekly.rows,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(b.action==='dish'){
  const data=[required(b.name,'Dish name'),clean(b.description,500),b.category==='soup'?'soup':'meal',integer(b.price,1,100000000,'price'),link(b.image),b.enabled!==false];
