@@ -30,11 +30,16 @@ CREATE TABLE IF NOT EXISTS zk_sessions(token_hash text PRIMARY KEY,customer_id u
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS customer_id uuid REFERENCES zk_customers(id);
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS payment_status text NOT NULL DEFAULT 'unpaid';
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS payment_ref text UNIQUE;
+ALTER TABLE zk_customers ADD COLUMN IF NOT EXISTS username text;
+CREATE UNIQUE INDEX IF NOT EXISTS zk_username_unique ON zk_customers(lower(username));
+ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS status_updated timestamptz DEFAULT now();
+CREATE TABLE IF NOT EXISTS zk_reviews(customer_id uuid PRIMARY KEY REFERENCES zk_customers(id), nickname text NOT NULL, rating integer NOT NULL CHECK(rating BETWEEN 1 AND 5), body text NOT NULL, created timestamptz DEFAULT now(), visible boolean DEFAULT true);
+CREATE TABLE IF NOT EXISTS zk_media(id uuid PRIMARY KEY, mime text NOT NULL, bytes bytea NOT NULL);
 `;
 const hashToken=t=>crypto.createHash('sha256').update(t).digest('hex');
 const passwordHash=async(p,salt)=>Buffer.from(await new Promise((resolve,reject)=>crypto.scrypt(p,salt,64,(e,k)=>e?reject(e):resolve(k)))).toString('hex');
 const sessionToken=req=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('zk_session='))?.slice(11)||'';
-async function customer(p,req){const t=sessionToken(req);if(!t)return null;return (await p.query('SELECT c.id,c.name,c.email,c.phone FROM zk_sessions s JOIN zk_customers c ON c.id=s.customer_id WHERE s.token_hash=$1 AND s.expires>now()',[hashToken(t)])).rows[0]||null}
+async function customer(p,req){const t=sessionToken(req);if(!t)return null;return (await p.query('SELECT c.id,c.name,c.email,c.phone,c.username FROM zk_sessions s JOIN zk_customers c ON c.id=s.customer_id WHERE s.token_hash=$1 AND s.expires>now()',[hashToken(t)])).rows[0]||null}
 async function loginSession(p,res,id){const t=crypto.randomBytes(32).toString('hex');await p.query("INSERT INTO zk_sessions VALUES($1,$2,now()+interval '7 days')",[hashToken(t),id]);res.setHeader('Set-Cookie','zk_session='+t+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800')}
 async function paystack(path,body){if(!process.env.PAYSTACK_SECRET_KEY)throw fail('Online payments are not activated yet',503);const r=await fetch('https://api.paystack.co'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok||!d.status)throw fail('Payment provider could not complete the request',502);return d.data}
 async function verifyPayment(p,ref){const o=(await p.query('SELECT id,total,payment_ref,payment_status FROM zk_orders WHERE payment_ref=$1',[ref])).rows[0];if(!o)throw fail('Payment reference not found',404);const v=await paystack('/transaction/verify/'+encodeURIComponent(ref));if(v.status==='success'&&v.reference===ref&&v.currency==='NGN'&&Number(v.amount)===o.total*100){await p.query("UPDATE zk_orders SET payment_status='paid' WHERE id=$1",[o.id]);return {paid:true,id:o.id}}return {paid:false,id:o.id}}
@@ -45,9 +50,9 @@ const integer=(v,min,max,label)=>{const n=Number(v);if(!Number.isSafeInteger(n)|
 const local=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Africa/Lagos',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).split(' ');
 const date=(v)=>{const s=clean(v,10);if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||!Number.isFinite(Date.parse(s))||new Date(s).toISOString().slice(0,10)!==s)throw fail('Invalid date');return s};
 const time=(v)=>{const s=clean(v,5);if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(s))throw fail('Invalid time');return s};
-const link=(v)=>{const s=clean(v,1000);if(!s)return '';let u;try{u=new URL(s)}catch{throw fail('Use a valid HTTPS media URL')}if(u.protocol!=='https:')throw fail('Use HTTPS media URLs');return u.href};
+const link=(v)=>{const s=clean(v,1000);if(!s)return '';if(/^\/api\/shop\?media=[0-9a-f-]{36}$/.test(s))return s;let u;try{u=new URL(s)}catch{throw fail('Use a valid HTTPS media URL')}if(u.protocol!=='https:')throw fail('Use HTTPS media URLs');return u.href};
 const auth=req=>{const expected=process.env.ADMIN_PASSWORD;if(!expected)return false;const provided=String(req.headers.authorization||'').replace(/^Bearer /,'');const a=Buffer.from(provided),b=Buffer.from(expected);return a.length===b.length&&crypto.timingSafeEqual(a,b)};
-const status=(v)=>{if(!['new','confirmed','preparing','ready','completed','cancelled'].includes(v))throw fail('Invalid status');return v};
+const status=(v)=>{if(!['new','confirmed','preparing','ready','out_for_delivery','delivered','completed','cancelled'].includes(v))throw fail('Invalid status');return v};
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
  if(!process.env.DATABASE_URL)return res.status(503).json({error:'The kitchen database is not connected yet. Please try again later.'});
@@ -56,9 +61,12 @@ export default async function handler(req,res){
  const p=db();await p.query(schema);await p.query(accountSchema);
  const [today,now]=local();
  if(req.method==='GET'){
+ if(req.query?.media){const m=(await p.query('SELECT mime,bytes FROM zk_media WHERE id::text=$1',[clean(req.query.media,36)])).rows[0];if(!m)return res.status(404).end();res.setHeader('Content-Type',m.mime);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','public, max-age=86400');return res.send(m.bytes)}
+ if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
+ const reviews=(await p.query('SELECT nickname,rating,body,created FROM zk_reviews WHERE visible ORDER BY created DESC LIMIT 100')).rows;
  const dishes=await p.query(`SELECT d.*,s.day::text,s.stock,s.starts::text,s.ends::text FROM zk_dishes d LEFT JOIN zk_daily s ON d.id=s.dish_id AND s.day=$1 WHERE d.enabled ORDER BY d.id`,[today]);
  const settings=await p.query('SELECT * FROM zk_settings');
- return res.json({today,now,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ return res.json({today,now,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),reviews,dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(req.method!=='POST')throw fail('Method not allowed',405);
  const b=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
@@ -67,12 +75,17 @@ export default async function handler(req,res){
  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||pw.length<10||pw.length>128)throw fail('Use a valid email and a password of 10–128 characters');
  let c;
  if(b.action==='signup'){
+ const username=clean(b.username,30).toLowerCase();if(username&&!/^[a-z0-9_]{3,30}$/.test(username))throw fail('Username must contain 3–30 letters, numbers or underscores');
  const salt=crypto.randomBytes(16).toString('hex'),h=await passwordHash(pw,salt);
- const result=await p.query('INSERT INTO zk_customers(id,name,email,phone,password_hash) VALUES($1,$2,$3,$4,$5) ON CONFLICT(email) DO NOTHING RETURNING id',[crypto.randomUUID(),required(b.name,'Name'),email,required(b.phone,'Phone',50),salt+':'+h]);if(!result.rowCount)throw fail('Unable to register. Try signing in.',409);c=result.rows[0];
+ const result=await p.query('INSERT INTO zk_customers(id,name,email,phone,password_hash,username) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id',[crypto.randomUUID(),required(b.name,'Name'),email,required(b.phone,'Phone',50),salt+':'+h,username||null]);if(!result.rowCount)throw fail('Email or username already in use',409);c=result.rows[0];
  }else{c=(await p.query('SELECT * FROM zk_customers WHERE email=$1',[email])).rows[0];const [salt,h]=(c?.password_hash||'00000000000000000000000000000000:'+ '0'.repeat(128)).split(':');const actual=await passwordHash(pw,salt);if(!c||!crypto.timingSafeEqual(Buffer.from(h,'hex'),Buffer.from(actual,'hex')))throw fail('Invalid email or password',401)}
  await loginSession(p,res,c.id);return res.json({ok:true});
  }
  if(b.action==='logout'){await p.query('DELETE FROM zk_sessions WHERE token_hash=$1',[hashToken(sessionToken(req))]);res.setHeader('Set-Cookie','zk_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');return res.json({ok:true})}
+ if(b.action==='review'){
+ const c=await customer(p,req);if(!c)throw fail('Sign in to review',401);
+ await p.query('INSERT INTO zk_reviews(customer_id,nickname,rating,body) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id) DO UPDATE SET nickname=EXCLUDED.nickname,rating=EXCLUDED.rating,body=EXCLUDED.body,created=now(),visible=true',[c.id,b.anonymous===true?(c.username||'Kitchen customer'):c.name,integer(b.rating,1,5,'rating'),required(b.body,'Review',1500)]);return res.json({ok:true});
+ }
  if(b.action==='account'||b.action==='pay'||b.action==='verifyPayment'){
  const c=await customer(p,req);if(!c)throw fail('Please sign in',401);
  if(b.action==='account'){const orders=(await p.query('SELECT id,requested::text,items,total,status,payment_status,payment_ref,created FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;return res.json({customer:c,orders})}
@@ -122,9 +135,16 @@ export default async function handler(req,res){
  return res.status(201).json({id});
  }
  if(!auth(req))throw fail('Invalid admin password',401);
+ if(b.action==='upload'){
+ const mime=String(b.mime||'');if(!['image/jpeg','image/png','image/webp'].includes(mime))throw fail('Choose JPG, PNG or WebP');
+ const bytes=Buffer.from(String(b.data||''),'base64');if(!bytes.length||bytes.length>2000000)throw fail('Image must be under 2 MB');
+ const valid=mime==='image/jpeg'?bytes[0]===255&&bytes[1]===216:mime==='image/png'?bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP';if(!valid)throw fail('Invalid image');
+ const id=crypto.randomUUID();await p.query('INSERT INTO zk_media VALUES($1,$2,$3)',[id,mime,bytes]);return res.json({url:'/api/shop?media='+id});
+ }
+ if(b.action==='reviewVisibility'){await p.query('UPDATE zk_reviews SET visible=$1 WHERE customer_id::text=$2',[b.visible===true,clean(b.id,36)]);return res.json({ok:true})}
  if(b.action==='admin'){
- const [dishes,daily,orders,bookings,settings]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings')]);
- return res.json({today,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ const [dishes,daily,orders,bookings,settings,reviews]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC')]);
+ return res.json({today,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(b.action==='dish'){
  const data=[required(b.name,'Dish name'),clean(b.description,500),b.category==='soup'?'soup':'meal',integer(b.price,1,100000000,'price'),link(b.image),b.enabled!==false];
@@ -138,9 +158,9 @@ export default async function handler(req,res){
  }else if(b.action==='orderStatus'||b.action==='bookingStatus'){
  const table=b.action==='orderStatus'?'zk_orders':'zk_bookings';
  if(!/^[0-9a-f-]{36}$/i.test(b.id))throw fail('Invalid reference');
- await p.query('UPDATE '+table+' SET status=$1 WHERE id=$2',[status(b.status),b.id]);
+ await p.query('UPDATE '+table+' SET status=$1'+(table==='zk_orders'?',status_updated=now()':'')+' WHERE id=$2',[status(b.status),b.id]);
  }else if(b.action==='settings'){
- const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage)};
+ const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage),chefPortrait:link(b.chefPortrait),authFoodOne:link(b.authFoodOne),authFoodTwo:link(b.authFoodTwo)};
  for(const [key,value] of Object.entries(values))await p.query('INSERT INTO zk_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[key,value]);
  }else throw fail('Unknown action');
  return res.json({ok:true});
