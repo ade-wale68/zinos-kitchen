@@ -87,14 +87,16 @@ export default async function handler(req,res){
  if(req.method!=='POST')throw fail('Method not allowed',405);
  const b=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
  if(b.action==='signup'||b.action==='login'){
- const email=required(b.email,'Email',254).toLowerCase(),pw=String(b.password||'');
- if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||pw.length<10||pw.length>128)throw fail('Use a valid email and a password of 10–128 characters');
+ const identifier=required(b.action==='signup'?b.email:(b.identifier??b.email),'Email or username',254).toLowerCase(),pw=String(b.password||'');
+ const email=identifier;
+ if(b.action==='signup'&&(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||pw.length<10||pw.length>128))throw fail('Use a valid email and a password of 10–128 characters');
+ if(b.action==='login'&&(!pw||pw.length>128))throw fail('Invalid email, username or password',401);
  let c;
  if(b.action==='signup'){
  const username=clean(b.username,30).toLowerCase();if(username&&!/^[a-z0-9_]{3,30}$/.test(username))throw fail('Username must contain 3–30 letters, numbers or underscores');
  const salt=crypto.randomBytes(16).toString('hex'),h=await passwordHash(pw,salt);
  const result=await p.query('INSERT INTO zk_customers(id,name,email,phone,password_hash,username) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id',[crypto.randomUUID(),required(b.name,'Name'),email,required(b.phone,'Phone',50),salt+':'+h,username||null]);if(!result.rowCount)throw fail('Email or username already in use',409);c=result.rows[0];
- }else{c=(await p.query('SELECT * FROM zk_customers WHERE email=$1',[email])).rows[0];const [salt,h]=(c?.password_hash||'00000000000000000000000000000000:'+ '0'.repeat(128)).split(':');const actual=await passwordHash(pw,salt);if(!c||!crypto.timingSafeEqual(Buffer.from(h,'hex'),Buffer.from(actual,'hex')))throw fail('Invalid email or password',401)}
+ }else{c=(await p.query('SELECT * FROM zk_customers WHERE lower(email)=$1 OR lower(username)=$1 LIMIT 1',[identifier])).rows[0];const [salt,h]=(c?.password_hash||'00000000000000000000000000000000:'+ '0'.repeat(128)).split(':');const actual=await passwordHash(pw,salt);if(!c||!crypto.timingSafeEqual(Buffer.from(h,'hex'),Buffer.from(actual,'hex')))throw fail('Invalid email, username or password',401)}
  await loginSession(p,res,c.id);return res.json({ok:true});
  }
  if(b.action==='logout'){await p.query('DELETE FROM zk_sessions WHERE token_hash=$1',[hashToken(sessionToken(req))]);res.setHeader('Set-Cookie','zk_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');return res.json({ok:true})}
