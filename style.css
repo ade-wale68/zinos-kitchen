@@ -92,3 +92,11 @@ html[data-theme=dark] .catering-banner p:not(.eyebrow){color:var(--photo-muted)}
  .menu-grid{margin-top:20px;margin-bottom:20px}
 }
 @media(max-width:360px){.catering-banner>div{padding-inline:0}.catering-banner .button{font-size:14px}.art-caption{font-size:11px}}
+
+/* Final palette polish for both storefront themes. */
+.hero,.catering-banner{--photo-ink:#fff8e9;--photo-muted:#f0eadc;--photo-gold:#ffd18d}
+html[data-theme=dark] .section h2 em{color:#efb567}
+html[data-theme=dark] .section .eyebrow{color:#d9bd8d}
+.ticker{background:#e9a54b;color:#18291e}
+.art-caption{box-shadow:0 4px 20px #0b151033}
+@media(max-width:760px){.hero-art img,.hero-art video{filter:saturate(.9) contrast(1.03) brightness(.96)}.hero-copy .hero-note{color:#e1dfd3}.catering-banner .button{box-shadow:0 5px 18px #0b151033}}
