@@ -160,7 +160,7 @@ export default async function handler(req,res){
  if(!/^[0-9a-f-]{36}$/i.test(b.id))throw fail('Invalid reference');
  await p.query('UPDATE '+table+' SET status=$1'+(table==='zk_orders'?',status_updated=now()':'')+' WHERE id=$2',[status(b.status),b.id]);
  }else if(b.action==='settings'){
- const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage),chefPortrait:link(b.chefPortrait),authFoodOne:link(b.authFoodOne),authFoodTwo:link(b.authFoodTwo)};
+ const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),tiktok:link(b.tiktok),whatsapp:link(b.whatsapp),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage),chefPortrait:link(b.chefPortrait),authFoodOne:link(b.authFoodOne),authFoodTwo:link(b.authFoodTwo)};
  for(const [key,value] of Object.entries(values))await p.query('INSERT INTO zk_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[key,value]);
  }else throw fail('Unknown action');
  return res.json({ok:true});
