@@ -12,6 +12,12 @@ CREATE TABLE IF NOT EXISTS zk_daily (
  dish_id bigint REFERENCES zk_dishes(id) ON DELETE CASCADE, day date NOT NULL, stock integer NOT NULL CHECK(stock>=0),
  starts time NOT NULL, ends time NOT NULL, PRIMARY KEY(dish_id,day), CHECK(ends>starts)
 );
+CREATE TABLE IF NOT EXISTS zk_weekly (
+dish_id bigint REFERENCES zk_dishes(id) ON DELETE CASCADE,
+weekday integer NOT NULL CHECK(weekday BETWEEN 0 AND 6),
+stock integer NOT NULL CHECK(stock>=0), starts time NOT NULL, ends time NOT NULL,
+enabled boolean NOT NULL DEFAULT true, PRIMARY KEY(dish_id,weekday), CHECK(ends>starts)
+);
 CREATE TABLE IF NOT EXISTS zk_orders (
  id uuid PRIMARY KEY, created timestamptz DEFAULT now(), name text NOT NULL, phone text NOT NULL,
  address text NOT NULL, method text NOT NULL, requested date NOT NULL, notes text NOT NULL DEFAULT '',
@@ -60,6 +66,13 @@ export default async function handler(req,res){
  try{
  const p=db();await p.query(schema);await p.query(accountSchema);
  const [today,now]=local();
+ // Create a fresh inventory row only once per dish and Lagos calendar date.
+ // Never overwrite an existing day's remaining stock or a manual date override.
+ await p.query(`INSERT INTO zk_daily(dish_id,day,stock,starts,ends)
+ SELECT w.dish_id,$1::date,w.stock,w.starts,w.ends FROM zk_weekly w
+ JOIN zk_dishes d ON d.id=w.dish_id WHERE w.enabled AND d.enabled AND d.category<>'soup'
+ AND w.weekday=EXTRACT(DOW FROM $1::date)
+ ON CONFLICT(dish_id,day) DO NOTHING`,[today]);
  if(req.method==='GET'){
  if(req.query?.media){const m=(await p.query('SELECT mime,bytes FROM zk_media WHERE id::text=$1',[clean(req.query.media,36)])).rows[0];if(!m)return res.status(404).end();res.setHeader('Content-Type',m.mime);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','public, max-age=86400');return res.send(m.bytes)}
  if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
@@ -143,13 +156,23 @@ export default async function handler(req,res){
  }
  if(b.action==='reviewVisibility'){await p.query('UPDATE zk_reviews SET visible=$1 WHERE customer_id::text=$2',[b.visible===true,clean(b.id,36)]);return res.json({ok:true})}
  if(b.action==='admin'){
- const [dishes,daily,orders,bookings,settings,reviews]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC')]);
- return res.json({today,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ const [dishes,daily,orders,bookings,settings,reviews,weekly]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders ORDER BY created DESC LIMIT 500'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC'),p.query('SELECT w.*,w.starts::text AS starts,w.ends::text AS ends,d.name FROM zk_weekly w JOIN zk_dishes d ON d.id=w.dish_id ORDER BY w.weekday,d.name')]);
+ return res.json({today,weekly:weekly.rows,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(b.action==='dish'){
  const data=[required(b.name,'Dish name'),clean(b.description,500),b.category==='soup'?'soup':'meal',integer(b.price,1,100000000,'price'),link(b.image),b.enabled!==false];
  if(b.id)await p.query('UPDATE zk_dishes SET name=$1,description=$2,category=$3,price=$4,image=$5,enabled=$6 WHERE id=$7',[...data,integer(b.id,1,Number.MAX_SAFE_INTEGER,'dish')]);
  else await p.query('INSERT INTO zk_dishes(name,description,category,price,image,enabled) VALUES($1,$2,$3,$4,$5,$6)',data);
+ }else if(b.action==='weekly'){
+ const id=integer(b.id,1,Number.MAX_SAFE_INTEGER,'dish'),weekday=integer(b.weekday,0,6,'weekday');
+ const starts=time(b.starts),ends=time(b.ends),stock=integer(b.stock,0,100000,'weekly stock');
+ if(ends<=starts)throw fail('Choose a valid availability window');
+ const d=(await p.query('SELECT category FROM zk_dishes WHERE id=$1',[id])).rows[0];if(!d||d.category==='soup')throw fail('Soups are pre-order only');
+ const enabled=b.enabled!==false;
+ const tx=await p.connect();try{await tx.query('BEGIN');
+ await tx.query('INSERT INTO zk_weekly(dish_id,weekday,stock,starts,ends,enabled) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(dish_id,weekday) DO UPDATE SET stock=EXCLUDED.stock,starts=EXCLUDED.starts,ends=EXCLUDED.ends,enabled=EXCLUDED.enabled',[id,weekday,stock,starts,ends,enabled]);
+ if(enabled)await tx.query(`INSERT INTO zk_daily(dish_id,day,stock,starts,ends) SELECT $1,$2::date,$3,$4::time,$5::time WHERE EXTRACT(DOW FROM $2::date)=$6 ON CONFLICT(dish_id,day) DO NOTHING`,[id,today,stock,starts,ends,weekday]);
+ await tx.query('COMMIT')}catch(e){await tx.query('ROLLBACK');throw e}finally{tx.release()}
  }else if(b.action==='daily'){
  const id=integer(b.id,1,Number.MAX_SAFE_INTEGER,'dish'),day=date(b.day),starts=time(b.starts),ends=time(b.ends);
  if(day<today||ends<=starts)throw fail('Choose a valid date and availability window');
