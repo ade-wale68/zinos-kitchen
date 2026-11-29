@@ -10,5 +10,11 @@
       "source": "/admin",
       "destination": "/admin.html"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/shop?reconcile=1",
+      "schedule": "0 3 * * *"
+    }
   ]
 }
