@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS zk_settings (key text PRIMARY KEY,value text NOT NULL
 `;
 const deliveryZones={campus:{label:'University of Ilorin — On campus',fee:500},college:{label:'University of Ilorin — College',fee:1200},offcampus:{label:'University of Ilorin — Off-campus vicinity',fee:1000}};
 const accountSchema=`
+ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS checkout_url text;
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_zone text;
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS delivery_fee integer NOT NULL DEFAULT 0;
@@ -79,7 +80,7 @@ export default async function handler(req,res){
  ON CONFLICT(dish_id,day) DO NOTHING`,[today]);
  if(req.method==='GET'){
  if(req.query?.media){const m=(await p.query('SELECT mime,bytes FROM zk_media WHERE id::text=$1',[clean(req.query.media,36)])).rows[0];if(!m)return res.status(404).end();res.setHeader('Content-Type',m.mime);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','public, max-age=86400');return res.send(m.bytes)}
- if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
+ if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1 AND deleted_at IS NULL',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
  const reviews=(await p.query('SELECT nickname,rating,body,created FROM zk_reviews WHERE visible ORDER BY created DESC LIMIT 100')).rows;
  const dishes=await p.query(`SELECT d.*,s.day::text,s.stock,s.starts::text,s.ends::text FROM zk_dishes d LEFT JOIN zk_daily s ON d.id=s.dish_id AND s.day=$1 WHERE d.enabled ORDER BY d.id`,[today]);
  const settings=await p.query('SELECT * FROM zk_settings');
@@ -105,17 +106,28 @@ export default async function handler(req,res){
  const c=await customer(p,req);if(!c)throw fail('Sign in to review',401);
  await p.query('INSERT INTO zk_reviews(customer_id,nickname,rating,body) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id) DO UPDATE SET nickname=EXCLUDED.nickname,rating=EXCLUDED.rating,body=EXCLUDED.body,created=now(),visible=true',[c.id,b.anonymous===true?(c.username||'Kitchen customer'):c.name,integer(b.rating,1,5,'rating'),required(b.body,'Review',1500)]);return res.json({ok:true});
  }
+ if(b.action==='deleteUnpaidOrder'){
+ const admin=auth(req),c=admin?null:await customer(p,req);if(!admin&&!c)throw fail('Please sign in',401);
+ client=await p.connect();await client.query('BEGIN');
+ const o=(await client.query('SELECT *,requested::text AS requested FROM zk_orders WHERE id::text=$1 AND deleted_at IS NULL FOR UPDATE',[clean(b.id,36)])).rows[0];
+ if(!o||(!admin&&o.customer_id!==c.id))throw fail('Order not found',404);
+ if(o.payment_status!=='unpaid')throw fail('Only unpaid orders can be deleted',409);
+ if(o.payment_ref)throw fail('Payment checkout was started. This order cannot safely be deleted until the payment is resolved.',409);
+ if(!admin&&!['new','cancelled'].includes(o.status))throw fail('Contact the kitchen to remove this order',409);
+ if(o.status==='new'){for(const i of o.items.filter(i=>i.mode==='daily').sort((a,b)=>Number(a.id)-Number(b.id))){await client.query('UPDATE zk_daily SET stock=stock+$1 WHERE dish_id=$2 AND day=$3',[i.qty,i.id,o.requested]);}}
+ await client.query('UPDATE zk_orders SET deleted_at=now(),status_updated=now() WHERE id=$1',[o.id]);await client.query('COMMIT');return res.json({ok:true});
+ }
  if(b.action==='account'||b.action==='pay'||b.action==='verifyPayment'){
  const c=await customer(p,req);if(!c)throw fail('Please sign in',401);
- if(b.action==='account'){const orders=(await p.query('SELECT id,requested::text,items,total,status,payment_status,payment_ref,created,delivery_zone,delivery_fee,method FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;return res.json({customer:c,orders})}
- const o=(await p.query('SELECT * FROM zk_orders WHERE id::text=$1 AND customer_id=$2',[clean(b.id,36),c.id])).rows[0];if(!o)throw fail('Order not found',404);
+ if(b.action==='account'){const orders=(await p.query('SELECT id,requested::text,items,total,status,payment_status,payment_ref,created,delivery_zone,delivery_fee,method FROM zk_orders WHERE customer_id=$1 AND deleted_at IS NULL ORDER BY created DESC',[c.id])).rows;return res.json({customer:c,orders})}
+ const o=(await p.query('SELECT * FROM zk_orders WHERE id::text=$1 AND customer_id=$2 AND deleted_at IS NULL',[clean(b.id,36),c.id])).rows[0];if(!o)throw fail('Order not found',404);
  if(b.action==='verifyPayment'){if(!o.payment_ref)throw fail('Payment has not been started');return res.json(await verifyPayment(p,o.payment_ref))}
  if(o.payment_status==='paid'||o.status==='cancelled')throw fail('This order cannot be paid');
  if(o.method==='delivery'&&!o.delivery_zone)throw fail('Delivery charges for this older order must be confirmed by the kitchen');
  if(!process.env.PAYSTACK_SECRET_KEY)throw fail('Online payments are not activated yet',503);
  if(o.payment_ref){const verified=await verifyPayment(p,o.payment_ref);if(verified.paid)return res.json({paid:true});if(o.checkout_url)return res.json({url:o.checkout_url});throw fail('Payment was already started. Verify the existing payment or contact the kitchen.');}
  const origin=process.env.PUBLIC_SITE_URL;if(!origin)throw fail('Payment callback is not configured',503);
- const ref='zk-'+crypto.randomUUID();const lock=await p.query('UPDATE zk_orders SET payment_ref=$1 WHERE id=$2 AND payment_ref IS NULL RETURNING id',[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
+ const ref='zk-'+crypto.randomUUID();const lock=await p.query('UPDATE zk_orders SET payment_ref=$1 WHERE id=$2 AND payment_ref IS NULL AND deleted_at IS NULL RETURNING id',[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
  const v=await paystack('/transaction/initialize',{email:c.email,amount:o.total*100,currency:'NGN',reference:ref,callback_url:origin+'/account.html?order='+o.id});
  const url=new URL(v.authorization_url);if(url.protocol!=='https:'||url.hostname!=='checkout.paystack.com')throw fail('Invalid payment checkout URL',502);
  await p.query('UPDATE zk_orders SET checkout_url=$1 WHERE id=$2 AND payment_ref=$3',[url.href,o.id,ref]);
@@ -167,23 +179,23 @@ export default async function handler(req,res){
  if(b.action==='reviewVisibility'){await p.query('UPDATE zk_reviews SET visible=$1 WHERE customer_id::text=$2',[b.visible===true,clean(b.id,36)]);return res.json({ok:true})}
  if(b.action==='orderLookup'){
  const id=clean(b.id,80).toLowerCase();if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))throw fail('Enter the full order reference ID');
- const order=(await p.query('SELECT *,requested::text AS requested FROM zk_orders WHERE id=$1::uuid',[id])).rows[0];if(!order)throw fail('No order found for this reference',404);return res.json({order});
+ const order=(await p.query('SELECT *,requested::text AS requested FROM zk_orders WHERE id=$1::uuid AND deleted_at IS NULL',[id])).rows[0];if(!order)throw fail('No order found for this reference',404);return res.json({order});
  }
  if(b.action==='orderArchive'){
- const page=integer(b.page??0,0,1000000,'page');const orders=await p.query("SELECT *,requested::text AS requested FROM zk_orders WHERE status IN ('completed','delivered','cancelled') ORDER BY status_updated DESC NULLS LAST,id LIMIT 51 OFFSET $1",[page*50]);return res.json({orders:orders.rows.slice(0,50),hasMore:orders.rows.length>50,page});
+ const page=integer(b.page??0,0,1000000,'page');const orders=await p.query("SELECT *,requested::text AS requested FROM zk_orders WHERE deleted_at IS NULL AND status IN ('completed','delivered','cancelled') ORDER BY status_updated DESC NULLS LAST,id LIMIT 51 OFFSET $1",[page*50]);return res.json({orders:orders.rows.slice(0,50),hasMore:orders.rows.length>50,page});
  }
  if(b.action==='customerOrders'){
  const id=required(b.id,'Customer ID',36);
  const c=(await p.query('SELECT id,name,email,phone,username,created FROM zk_customers WHERE id::text=$1',[id])).rows[0];if(!c)throw fail('Customer not found',404);
- const orders=(await p.query('SELECT id,name,phone,address,method,requested::text,notes,items,total,status,payment_status,created,delivery_zone,delivery_fee FROM zk_orders WHERE customer_id=$1 ORDER BY created DESC',[c.id])).rows;
+ const orders=(await p.query('SELECT id,name,phone,address,method,requested::text,notes,items,total,status,payment_status,created,delivery_zone,delivery_fee FROM zk_orders WHERE customer_id=$1 AND deleted_at IS NULL ORDER BY created DESC',[c.id])).rows;
  return res.json({customer:c,orders});
  }
  if(b.action==='admin'){
- const [dishes,daily,orders,bookings,settings,reviews,weekly,customers]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders WHERE status NOT IN (\'completed\',\'delivered\',\'cancelled\') ORDER BY created DESC'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC'),p.query('SELECT w.*,w.starts::text AS starts,w.ends::text AS ends,d.name FROM zk_weekly w JOIN zk_dishes d ON d.id=w.dish_id ORDER BY w.weekday,d.name'),p.query(`SELECT c.id,c.name,c.email,c.phone,c.username,c.created,COUNT(o.id)::int AS order_count,COALESCE(SUM(o.total) FILTER(WHERE o.status<>'cancelled'),0)::text AS order_value,COALESCE(SUM(o.total) FILTER(WHERE o.payment_status='paid'),0)::text AS paid_value,MAX(o.created) AS last_order,ARRAY_REMOVE(ARRAY_AGG(DISTINCT CASE WHEN o.method='delivery' THEN NULLIF(o.address,'') END),NULL) AS addresses FROM zk_customers c LEFT JOIN zk_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY c.created DESC`)]);
+ const [dishes,daily,orders,bookings,settings,reviews,weekly,customers]=await Promise.all([p.query('SELECT * FROM zk_dishes ORDER BY id'),p.query('SELECT s.*,s.day::text AS day,s.starts::text AS starts,s.ends::text AS ends,d.name FROM zk_daily s JOIN zk_dishes d ON d.id=s.dish_id ORDER BY s.day DESC,d.name'),p.query('SELECT *,requested::text AS requested FROM zk_orders WHERE deleted_at IS NULL AND status NOT IN (\'completed\',\'delivered\',\'cancelled\') ORDER BY created DESC'),p.query('SELECT *,day::text AS day,time::text AS time FROM zk_bookings ORDER BY created DESC LIMIT 500'),p.query('SELECT * FROM zk_settings'),p.query('SELECT * FROM zk_reviews ORDER BY created DESC'),p.query('SELECT w.*,w.starts::text AS starts,w.ends::text AS ends,d.name FROM zk_weekly w JOIN zk_dishes d ON d.id=w.dish_id ORDER BY w.weekday,d.name'),p.query(`SELECT c.id,c.name,c.email,c.phone,c.username,c.created,COUNT(o.id)::int AS order_count,COALESCE(SUM(o.total) FILTER(WHERE o.status<>'cancelled'),0)::text AS order_value,COALESCE(SUM(o.total) FILTER(WHERE o.payment_status='paid'),0)::text AS paid_value,MAX(o.created) AS last_order,ARRAY_REMOVE(ARRAY_AGG(DISTINCT CASE WHEN o.method='delivery' THEN NULLIF(o.address,'') END),NULL) AS addresses FROM zk_customers c LEFT JOIN zk_orders o ON o.customer_id=c.id AND o.deleted_at IS NULL GROUP BY c.id ORDER BY c.created DESC`)]);
  return res.json({today,customers:customers.rows,weekly:weekly.rows,reviews:reviews.rows,dishes:dishes.rows,daily:daily.rows,orders:orders.rows,bookings:bookings.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(b.action==='dish'){
- const data=[required(b.name,'Dish name'),clean(b.description,500),b.category==='soup'?'soup':'meal',integer(b.price,1,100000000,'price'),link(b.image),b.enabled!==false];
+ const data=[required(b.name,'Dish name'),clean(b.description,500),['meal','soup','extra'].includes(b.category)?b.category:'meal',integer(b.price,1,100000000,'price'),link(b.image),b.enabled!==false];
  if(b.id)await p.query('UPDATE zk_dishes SET name=$1,description=$2,category=$3,price=$4,image=$5,enabled=$6 WHERE id=$7',[...data,integer(b.id,1,Number.MAX_SAFE_INTEGER,'dish')]);
  else await p.query('INSERT INTO zk_dishes(name,description,category,price,image,enabled) VALUES($1,$2,$3,$4,$5,$6)',data);
  }else if(b.action==='weekly'){
