@@ -42,6 +42,8 @@ ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS customer_id uuid REFERENCES zk_cu
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS payment_status text NOT NULL DEFAULT 'unpaid';
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS payment_ref text UNIQUE;
 ALTER TABLE zk_customers ADD COLUMN IF NOT EXISTS username text;
+ALTER TABLE zk_customers ADD COLUMN IF NOT EXISTS google_sub text;
+CREATE UNIQUE INDEX IF NOT EXISTS zk_google_sub_unique ON zk_customers(google_sub);
 CREATE UNIQUE INDEX IF NOT EXISTS zk_username_unique ON zk_customers(lower(username));
 ALTER TABLE zk_orders ADD COLUMN IF NOT EXISTS status_updated timestamptz DEFAULT now();
 CREATE TABLE IF NOT EXISTS zk_reviews(customer_id uuid PRIMARY KEY REFERENCES zk_customers(id), nickname text NOT NULL, rating integer NOT NULL CHECK(rating BETWEEN 1 AND 5), body text NOT NULL, created timestamptz DEFAULT now(), visible boolean DEFAULT true);
@@ -51,9 +53,47 @@ const hashToken=t=>crypto.createHash('sha256').update(t).digest('hex');
 const passwordHash=async(p,salt)=>Buffer.from(await new Promise((resolve,reject)=>crypto.scrypt(p,salt,64,(e,k)=>e?reject(e):resolve(k)))).toString('hex');
 const sessionToken=req=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('zk_session='))?.slice(11)||'';
 async function customer(p,req){const t=sessionToken(req);if(!t)return null;return (await p.query('SELECT c.id,c.name,c.email,c.phone,c.username FROM zk_sessions s JOIN zk_customers c ON c.id=s.customer_id WHERE s.token_hash=$1 AND s.expires>now()',[hashToken(t)])).rows[0]||null}
-async function loginSession(p,res,id){const t=crypto.randomBytes(32).toString('hex');await p.query("INSERT INTO zk_sessions VALUES($1,$2,now()+interval '7 days')",[hashToken(t),id]);res.setHeader('Set-Cookie','zk_session='+t+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800')}
+async function loginSession(p,res,id){const t=crypto.randomBytes(32).toString('hex');await p.query("INSERT INTO zk_sessions VALUES($1,$2,now()+interval '7 days')",[hashToken(t),id]);const existing=res.getHeader('Set-Cookie');res.setHeader('Set-Cookie',[...(Array.isArray(existing)?existing:existing?[existing]:[]),'zk_session='+t+'; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800'])}
 async function paystack(path,body){if(!process.env.PAYSTACK_SECRET_KEY)throw fail('Online payments are not activated yet',503);const r=await fetch('https://api.paystack.co'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok||!d.status)throw fail('Payment provider could not complete the request',502);return d.data}
 async function verifyPayment(p,ref){const o=(await p.query('SELECT id,total,payment_ref,payment_status FROM zk_orders WHERE payment_ref=$1',[ref])).rows[0];if(!o)throw fail('Payment reference not found',404);const v=await paystack('/transaction/verify/'+encodeURIComponent(ref));if(v.status==='success'&&v.reference===ref&&v.currency==='NGN'&&Number(v.amount)===o.total*100){await p.query("UPDATE zk_orders SET payment_status='paid' WHERE id=$1",[o.id]);return {paid:true,id:o.id}}return {paid:false,id:o.id}}
+const googleEnabled=()=>!!(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET&&process.env.PUBLIC_SITE_URL);
+const googleCallback=()=>new URL('/api/shop?google=callback',process.env.PUBLIC_SITE_URL).href;
+const oauthCookie=(req,key)=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(key+'='))?.slice(key.length+1)||'';
+function googleRedirect(res,path){res.setHeader('Location',path);return res.status(303).end()}
+async function googleFlow(p,req,res){
+ if(!googleEnabled())return googleRedirect(res,'/account.html?googleError=setup');
+ const q=req.query||{};
+ if(q.google==='start'){
+ const current=await customer(p,req),linking=q.link==='1';
+ if(linking&&!current)return googleRedirect(res,'/account.html?googleError=signin');
+ const verifier=crypto.randomBytes(32).toString('base64url'),state=crypto.randomBytes(32).toString('base64url');
+ const payload=Buffer.from(JSON.stringify({state,verifier,link:linking?current.id:null,next:q.next==='reviews'?'reviews':'home'})).toString('base64url');
+ const signature=crypto.createHmac('sha256',process.env.GOOGLE_CLIENT_SECRET).update(payload).digest('base64url');
+ res.setHeader('Set-Cookie','zk_google='+payload+'.'+signature+'; HttpOnly; Secure; SameSite=Lax; Path=/api/shop; Max-Age=600');
+ const u=new URL('https://accounts.google.com/o/oauth2/v2/auth');
+ u.search=new URLSearchParams({client_id:process.env.GOOGLE_CLIENT_ID,redirect_uri:googleCallback(),response_type:'code',scope:'openid email profile',state,code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',prompt:'select_account'}).toString();
+ return googleRedirect(res,u.href);
+ }
+ res.setHeader('Set-Cookie','zk_google=; HttpOnly; Secure; SameSite=Lax; Path=/api/shop; Max-Age=0');
+ try{
+ const [payload,sig]=oauthCookie(req,'zk_google').split('.');
+ if(!payload||!sig||sig!==crypto.createHmac('sha256',process.env.GOOGLE_CLIENT_SECRET).update(payload).digest('base64url'))throw Error('state');
+ const ctx=JSON.parse(Buffer.from(payload,'base64url').toString());
+ if(!q.code||q.state!==ctx.state)throw Error('state');
+ const tokenResponse=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({code:String(q.code),client_id:process.env.GOOGLE_CLIENT_ID,client_secret:process.env.GOOGLE_CLIENT_SECRET,redirect_uri:googleCallback(),grant_type:'authorization_code',code_verifier:ctx.verifier})});
+ const token=await tokenResponse.json();if(!tokenResponse.ok||!token.access_token)throw Error('token');
+ const profileResponse=await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:'Bearer '+token.access_token}});
+ const profile=await profileResponse.json();if(!profileResponse.ok||!profile.sub||profile.email_verified!==true||!profile.email)throw Error('profile');
+ const email=String(profile.email).trim().toLowerCase(),sub=String(profile.sub);
+ let c=(await p.query('SELECT id,phone FROM zk_customers WHERE google_sub=$1',[sub])).rows[0];
+ if(ctx.link){const current=await customer(p,req);if(!current||current.id!==ctx.link||current.email.toLowerCase()!==email)return googleRedirect(res,'/account.html?googleError=match');if(c&&c.id!==current.id)return googleRedirect(res,'/account.html?googleError=match');const linked=await p.query('UPDATE zk_customers SET google_sub=$1 WHERE id=$2 AND (google_sub IS NULL OR google_sub=$1) RETURNING id,phone',[sub,current.id]);if(!linked.rowCount)return googleRedirect(res,'/account.html?googleError=match');c=linked.rows[0];}
+ if(!c){const existing=await p.query('SELECT id FROM zk_customers WHERE lower(email)=$1',[email]);if(existing.rowCount)return googleRedirect(res,'/account.html?mode=login&googleError=link');
+ const salt=crypto.randomBytes(16).toString('hex'),hash=await passwordHash(crypto.randomBytes(48).toString('hex'),salt);
+ const created=await p.query('INSERT INTO zk_customers(id,name,email,phone,password_hash,google_sub) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id,phone',[crypto.randomUUID(),clean(profile.name||email.split('@')[0],250),email,'',salt+':'+hash,sub]);
+ c=created.rows[0];if(!c)return googleRedirect(res,'/account.html?mode=login&googleError=link');}
+ await loginSession(p,res,c.id);return googleRedirect(res,ctx.link?'/account.html?google=linked':!c.phone?'/account.html?google=complete'+(ctx.next==='reviews'?'&next=reviews':''):ctx.next==='reviews'?'/reviews.html':'/');
+ }catch{return googleRedirect(res,'/account.html?googleError=failed')}
+}
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const clean=(v,n=250)=>String(v??'').trim().slice(0,n);
 const required=(v,label,n=250)=>{const s=clean(v,n);if(!s)throw fail(label+' is required');return s};
@@ -79,13 +119,14 @@ export default async function handler(req,res){
  AND w.weekday=EXTRACT(DOW FROM $1::date)
  ON CONFLICT(dish_id,day) DO NOTHING`,[today]);
  if(req.method==='GET'){
+ if(['start','callback'].includes(req.query?.google))return googleFlow(p,req,res);
  if(req.query?.support==='1'){const row=(await p.query("SELECT value FROM zk_settings WHERE key='customerService'")).rows[0];return res.json({url:row?.value||''})}
  if(req.query?.media){const m=(await p.query('SELECT mime,bytes FROM zk_media WHERE id::text=$1',[clean(req.query.media,36)])).rows[0];if(!m)return res.status(404).end();res.setHeader('Content-Type',m.mime);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','public, max-age=86400');return res.send(m.bytes)}
  if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1 AND deleted_at IS NULL',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
  const reviews=(await p.query('SELECT nickname,rating,body,created FROM zk_reviews WHERE visible ORDER BY created DESC LIMIT 100')).rows;
  const dishes=await p.query(`SELECT d.*,s.day::text,s.stock,s.starts::text,s.ends::text FROM zk_dishes d LEFT JOIN zk_daily s ON d.id=s.dish_id AND s.day=$1 WHERE d.enabled ORDER BY d.id`,[today]);
  const settings=await p.query('SELECT * FROM zk_settings');
- return res.json({today,now,deliveryZones,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),reviews,dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
+ return res.json({today,now,googleEnabled:googleEnabled(),deliveryZones,onlinePayment:!!process.env.PAYSTACK_SECRET_KEY,customer:await customer(p,req),reviews,dishes:dishes.rows,settings:Object.fromEntries(settings.rows.map(r=>[r.key,r.value]))});
  }
  if(req.method!=='POST')throw fail('Method not allowed',405);
  const b=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
@@ -103,6 +144,7 @@ export default async function handler(req,res){
  await loginSession(p,res,c.id);return res.json({ok:true});
  }
  if(b.action==='logout'){await p.query('DELETE FROM zk_sessions WHERE token_hash=$1',[hashToken(sessionToken(req))]);res.setHeader('Set-Cookie','zk_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');return res.json({ok:true})}
+ if(b.action==='completeProfile'){const c=await customer(p,req);if(!c)throw fail('Sign in first',401);const phone=required(b.phone,'Phone',50),username=clean(b.username,30).toLowerCase();if(username&&!/^[a-z0-9_]{3,30}$/.test(username))throw fail('Username must contain 3–30 letters, numbers or underscores');try{await p.query('UPDATE zk_customers SET phone=$1,username=COALESCE($2,username) WHERE id=$3',[phone,username||null,c.id])}catch(e){if(e.code==='23505')throw fail('Username already in use',409);throw e}return res.json({ok:true})}
  if(b.action==='review'){
  const c=await customer(p,req);if(!c)throw fail('Sign in to review',401);
  await p.query('INSERT INTO zk_reviews(customer_id,nickname,rating,body) VALUES($1,$2,$3,$4) ON CONFLICT(customer_id) DO UPDATE SET nickname=EXCLUDED.nickname,rating=EXCLUDED.rating,body=EXCLUDED.body,created=now(),visible=true',[c.id,b.anonymous===true?(c.username||'Kitchen customer'):c.name,integer(b.rating,1,5,'rating'),required(b.body,'Review',1500)]);return res.json({ok:true});
