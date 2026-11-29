@@ -78,14 +78,14 @@ async function reconcileOrder(p,id,{remove=false,owner=null}={}){
  }
  const expired=Date.now()-new Date(o.payment_started_at||o.created).getTime()>=checkoutMinutes()*60000;
  const terminal=verified&&['failed','abandoned','reversed'].includes(providerStatus);
- const cancel=(o.status==='cancelled'&&!o.payment_ref)||(!o.payment_ref&&(expired||remove))||(terminal&&expired);
+ const cancel=(o.status==='cancelled'&&(!o.payment_ref||terminal))||(!o.payment_ref&&(expired||remove))||(terminal&&expired);
  if(remove&&!cancel)throw fail('Payment is still open or pending. Wait until checkout expires and payment is verified.',409);
- if(cancel){if(o.status==='new')await releaseOrderStock(tx,o);await tx.query("UPDATE zk_orders SET status='cancelled',status_updated=now(),deleted_at=CASE WHEN $2 THEN now() ELSE deleted_at END WHERE id=$1",[o.id,remove])}
+ if(cancel){if(o.status==='new'&&!o.deleted_at)await releaseOrderStock(tx,o);await tx.query("UPDATE zk_orders SET status='cancelled',status_updated=now(),deleted_at=CASE WHEN $2 THEN now() ELSE deleted_at END WHERE id=$1",[o.id,remove])}
  await tx.query('COMMIT');return {paid:false,id:o.id,cancelled:cancel||o.status==='cancelled',providerStatus};
  }catch(e){await tx.query('ROLLBACK').catch(()=>{});throw e}finally{tx.release()}
 }
 async function verifyPayment(p,ref){const o=(await p.query('SELECT id FROM zk_orders WHERE payment_ref=$1',[ref])).rows[0];if(!o)throw fail('Payment reference not found',404);return reconcileOrder(p,o.id)}
-async function reconcileDue(p,owner=null){const rows=(await p.query("SELECT id FROM zk_orders WHERE payment_status='unpaid' AND ((status='new' AND COALESCE(payment_started_at,created)<=now()-($1::int*interval '1 minute')) OR (payment_ref IS NOT NULL AND status='cancelled' AND COALESCE(payment_started_at,created)>now()-interval '7 days')) AND ($2::uuid IS NULL OR customer_id=$2::uuid) ORDER BY (status='new') DESC,created DESC LIMIT 8",[checkoutMinutes(),owner])).rows;for(const o of rows){try{await reconcileOrder(p,o.id)}catch(e){console.warn('Order reconciliation deferred',o.id,e.status||'error')}}}
+async function reconcileDue(p,owner=null){const rows=(await p.query("SELECT id FROM zk_orders WHERE payment_status='unpaid' AND ((status='new' AND (payment_ref IS NOT NULL OR COALESCE(payment_started_at,created)<=now()-($1::int*interval '1 minute'))) OR (payment_ref IS NOT NULL AND status='cancelled' AND COALESCE(payment_started_at,created)>now()-interval '7 days')) AND ($2::uuid IS NULL OR customer_id=$2::uuid) ORDER BY (status='new') DESC,created DESC LIMIT 8",[checkoutMinutes(),owner])).rows;for(const o of rows){try{await reconcileOrder(p,o.id)}catch(e){console.warn('Order reconciliation deferred',o.id,e.status||'error')}}}
 const googleEnabled=()=>!!(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET&&process.env.PUBLIC_SITE_URL);
 const googleCallback=()=>new URL('/api/shop?google=callback',process.env.PUBLIC_SITE_URL).href;
 const oauthCookie=(req,key)=>String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(key+'='))?.slice(key.length+1)||'';
