@@ -79,6 +79,7 @@ export default async function handler(req,res){
  AND w.weekday=EXTRACT(DOW FROM $1::date)
  ON CONFLICT(dish_id,day) DO NOTHING`,[today]);
  if(req.method==='GET'){
+ if(req.query?.support==='1'){const row=(await p.query("SELECT value FROM zk_settings WHERE key='customerService'")).rows[0];return res.json({url:row?.value||''})}
  if(req.query?.media){const m=(await p.query('SELECT mime,bytes FROM zk_media WHERE id::text=$1',[clean(req.query.media,36)])).rows[0];if(!m)return res.status(404).end();res.setHeader('Content-Type',m.mime);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','public, max-age=86400');return res.send(m.bytes)}
  if(req.query?.track){const o=(await p.query('SELECT id,status,method,requested::text,status_updated FROM zk_orders WHERE id::text=$1 AND deleted_at IS NULL',[clean(req.query.track,36)])).rows[0];if(!o)throw fail('Tracking link not found',404);return res.json(o)}
  const reviews=(await p.query('SELECT nickname,rating,body,created FROM zk_reviews WHERE visible ORDER BY created DESC LIMIT 100')).rows;
@@ -218,7 +219,7 @@ export default async function handler(req,res){
  if(!/^[0-9a-f-]{36}$/i.test(b.id))throw fail('Invalid reference');
  await p.query('UPDATE '+table+' SET status=$1'+(table==='zk_orders'?',status_updated=now()':'')+' WHERE id=$2',[status(b.status),b.id]);
  }else if(b.action==='settings'){
- const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),tiktok:link(b.tiktok),whatsapp:link(b.whatsapp),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage),chefPortrait:link(b.chefPortrait),authFoodOne:link(b.authFoodOne),authFoodTwo:link(b.authFoodTwo)};
+ const values={headline:clean(b.headline,180),about:clean(b.about,1200),phone:clean(b.phone,50),email:clean(b.email,150),instagram:link(b.instagram),tiktok:link(b.tiktok),whatsapp:link(b.whatsapp),customerService:link(b.customerService),heroVideo:link(b.heroVideo),heroImage:link(b.heroImage),chefPortrait:link(b.chefPortrait),authFoodOne:link(b.authFoodOne),authFoodTwo:link(b.authFoodTwo)};
  for(const [key,value] of Object.entries(values))await p.query('INSERT INTO zk_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[key,value]);
  }else throw fail('Unknown action');
  return res.json({ok:true});
