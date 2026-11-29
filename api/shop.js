@@ -191,7 +191,7 @@ export default async function handler(req,res){
  if(!process.env.PAYSTACK_SECRET_KEY)throw fail('Online payments are not activated yet',503);
  if(o.payment_ref){const verified=await verifyPayment(p,o.payment_ref);if(verified.paid)return res.json({paid:true});if(verified.cancelled)throw fail('This order has expired. Place a new order.',409);if(o.checkout_url)return res.json({url:o.checkout_url});throw fail('Payment was already started. Verify the existing payment or contact the kitchen.');}
  const origin=process.env.PUBLIC_SITE_URL;if(!origin)throw fail('Payment callback is not configured',503);
- const ref='zk-'+crypto.randomUUID();const lock=await p.query('UPDATE zk_orders SET payment_ref=$1,payment_started_at=now() WHERE id=$2 AND payment_ref IS NULL AND deleted_at IS NULL AND status='new' AND payment_status='unpaid' RETURNING id',[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
+ const ref='zk-'+crypto.randomUUID();const lock=await p.query("UPDATE zk_orders SET payment_ref=$1,payment_started_at=now() WHERE id=$2 AND payment_ref IS NULL AND deleted_at IS NULL AND status='new' AND payment_status='unpaid' RETURNING id",[ref,o.id]);if(!lock.rowCount)throw fail('Payment already started');
  const v=await paystack('/transaction/initialize',{email:c.email,amount:o.total*100,currency:'NGN',reference:ref,callback_url:origin+'/account.html?order='+o.id});
  const url=new URL(v.authorization_url);if(url.protocol!=='https:'||url.hostname!=='checkout.paystack.com')throw fail('Invalid payment checkout URL',502);
  await p.query('UPDATE zk_orders SET checkout_url=$1 WHERE id=$2 AND payment_ref=$3',[url.href,o.id,ref]);
